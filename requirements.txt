@@ -1,0 +1,11 @@
+streamlit
+pandas
+numpy
+scikit-learn
+langchain
+langgraph
+sentence-transformers
+faiss-cpu
+transformers
+torch
+python-dotenv
