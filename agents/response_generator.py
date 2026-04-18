@@ -1,34 +1,33 @@
 from utils.llm import generate_text
 
+
 def generate_final(query, sql=None, rag=None, pred=None):
-
     prompt = f"""
-    You are a healthcare AI assistant.
+You are a healthcare analytics assistant creating a combined structured and unstructured report.
 
-    User Query:
-    {query}
+User query:
+{query}
 
-    SQL Result:
-    {sql}
+SQL result:
+{sql}
 
-    RAG Knowledge:
-    {rag}
+Medical knowledge:
+{rag}
 
-    Prediction:
-    {pred}
+Prediction:
+{pred}
 
-    IMPORTANT RULES:
-    - If SQL result exists → prioritize it
-    - Do NOT ignore SQL results
-    - Do NOT hallucinate
-    - Keep response structured and clear
+Instructions:
+- Prioritize the SQL result when it contains data.
+- Use the medical knowledge only to explain context and possible reasons.
+- Do not make a diagnosis for a specific person.
+- Keep the response concise and structured.
 
-    Format:
-
-    ### 🩺 Summary
-    ### 📊 Findings
-    ### ⚠️ Risk Analysis
-    ### 💡 Recommendations
-    """
+Use this format:
+Summary
+Key data findings
+Medical context
+Recommendations
+"""
 
     return generate_text(prompt)

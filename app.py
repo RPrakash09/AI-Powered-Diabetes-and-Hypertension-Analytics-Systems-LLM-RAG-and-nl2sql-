@@ -1,246 +1,427 @@
-import streamlit as st
-import pandas as pd
+import html
+import os
 import sqlite3
 from io import BytesIO
+
 import matplotlib.pyplot as plt
-
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Image, Paragraph
+import pandas as pd
+import streamlit as st
 from reportlab.lib import colors
+from reportlab.lib.pagesizes import landscape, letter
 from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from agents.nl2sql_agent import generate_sql, clean_sql
+from agents.nl2sql_agent import clean_sql, generate_sql
 from agents.rag_agent import rag_pipeline
 from agents.response_generator import generate_final
+from database.db_setup import create_database
 
-st.set_page_config(layout="wide")
-st.title("🧠 Healthcare Multi-Agent AI Dashboard")
 
-# SESSION STATE
-if "df" not in st.session_state:
-    st.session_state.df = None
+DB_PATH = "database/healthcare.db"
 
-if "hybrid_df" not in st.session_state:
-    st.session_state.hybrid_df = None
 
-# -----------------------------
-# CHART
-# -----------------------------
-def create_chart(df, x, y):
-    fig, ax = plt.subplots()
-    df.plot(kind="bar", x=x, y=y, ax=ax)
-    path = "chart.png"
-    plt.savefig(path)
-    plt.close()
-    return path
+def ensure_database():
+    if not os.path.exists(DB_PATH):
+        create_database()
 
-# -----------------------------
-# TEXT PDF
-# -----------------------------
-def generate_text_pdf(text):
+
+def execute_sql(query):
+    sql_raw = generate_sql(query)
+    sql = clean_sql(sql_raw, query)
+
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        df = pd.read_sql_query(sql, conn)
+        return sql, df, None
+    except Exception as exc:
+        return sql, pd.DataFrame(), str(exc)
+    finally:
+        conn.close()
+
+
+def apply_dataframe_filter(df, key_prefix):
+    if df.empty:
+        return df
+
+    st.markdown("#### Filter")
+    columns = df.columns.tolist()
+    selected_col = st.selectbox("Filter column", columns, key=f"{key_prefix}_filter_col")
+
+    filtered = df.copy()
+    if pd.api.types.is_numeric_dtype(filtered[selected_col]):
+        min_value = float(filtered[selected_col].min())
+        max_value = float(filtered[selected_col].max())
+        if min_value < max_value:
+            selected_range = st.slider(
+                "Value range",
+                min_value=min_value,
+                max_value=max_value,
+                value=(min_value, max_value),
+                key=f"{key_prefix}_range",
+            )
+            filtered = filtered[
+                (filtered[selected_col] >= selected_range[0])
+                & (filtered[selected_col] <= selected_range[1])
+            ]
+    else:
+        values = sorted(filtered[selected_col].dropna().astype(str).unique().tolist())
+        selected_values = st.multiselect(
+            "Allowed values",
+            values,
+            default=values,
+            key=f"{key_prefix}_values",
+        )
+        filtered = filtered[filtered[selected_col].astype(str).isin(selected_values)]
+
+    return filtered
+
+
+def build_chart(df, key_prefix):
+    if df.empty:
+        return None, None
+
+    numeric_cols = df.select_dtypes(include="number").columns.tolist()
+    if not numeric_cols:
+        st.info("No numeric columns are available for charting.")
+        return None, None
+
+    all_cols = df.columns.tolist()
+
+    # 🔥 SMART DEFAULTS
+    if len(all_cols) >= 2:
+        default_x = all_cols[0]
+    else:
+        default_x = all_cols[0]
+
+    x_col = st.selectbox(
+        "X axis",
+        all_cols,
+        index=all_cols.index(default_x),
+        key=f"{key_prefix}_x"
+    )
+
+    # 🔥 REMOVE X FROM Y OPTIONS (CRITICAL FIX)
+    y_options = [col for col in numeric_cols if col != x_col]
+
+    if not y_options:
+        st.warning("No valid Y-axis column available for plotting.")
+        return None, None
+
+    y_col = st.selectbox(
+        "Y axis",
+        y_options,
+        index=0,
+        key=f"{key_prefix}_y"
+    )
+
+    chart_type = st.selectbox(
+        "Graph type",
+        ["Bar chart", "Line chart", "Scatter plot"],
+        key=f"{key_prefix}_chart_type",
+    )
+
+    chart_df = df[[x_col, y_col]].dropna().copy()
+
+    if chart_df.empty:
+        st.info("No rows remain after filtering, so the graph cannot be drawn.")
+        return None, None
+
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+
+    try:
+        if chart_type == "Line chart":
+            chart_df.plot(kind="line", x=x_col, y=y_col, ax=ax, marker="o")
+        elif chart_type == "Scatter plot":
+            chart_df.plot(kind="scatter", x=x_col, y=y_col, ax=ax)
+        else:
+            chart_df.plot(kind="bar", x=x_col, y=y_col, ax=ax)
+
+        ax.set_xlabel(x_col)
+        ax.set_ylabel(y_col)
+        ax.set_title(f"{y_col} by {x_col}")
+        ax.tick_params(axis="x", rotation=35)
+        fig.tight_layout()
+
+        st.pyplot(fig)
+
+    except Exception as e:
+        st.error(f"Chart error: {e}")
+        return None, None
+
+    image_buffer = BytesIO()
+    fig.savefig(image_buffer, format="png", dpi=150, bbox_inches="tight")
+    image_buffer.seek(0)
+    plt.close(fig)
+
+    return image_buffer, {"x": x_col, "y": y_col, "type": chart_type}
+
+def _paragraph(text, style):
+    safe = html.escape(str(text)).replace("\n", "<br/>")
+    return Paragraph(safe, style)
+
+
+def generate_pdf_report(title, query, sql=None, df=None, answer=None, chart_buffer=None):
     buffer = BytesIO()
-    doc = SimpleDocTemplate(buffer)
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(letter),
+        rightMargin=28,
+        leftMargin=28,
+        topMargin=28,
+        bottomMargin=28,
+    )
     styles = getSampleStyleSheet()
-
     elements = []
-    for line in text.split("\n"):
-        elements.append(Paragraph(line, styles["Normal"]))
+
+    elements.append(Paragraph(title, styles["Title"]))
+    elements.append(Spacer(1, 10))
+    elements.append(Paragraph("User Query", styles["Heading2"]))
+    elements.append(_paragraph(query, styles["BodyText"]))
+
+    if sql:
+        elements.append(Spacer(1, 8))
+        elements.append(Paragraph("Generated SQL", styles["Heading2"]))
+        elements.append(_paragraph(sql, styles["Code"]))
+
+    if df is not None and not df.empty:
+        elements.append(Spacer(1, 8))
+        elements.append(Paragraph("Tabular Result", styles["Heading2"]))
+
+        export_df = df.head(50).copy()
+        table_data = [export_df.columns.tolist()] + export_df.astype(str).values.tolist()
+        page_width = landscape(letter)[0] - 56
+        col_width = page_width / max(len(export_df.columns), 1)
+        table = Table(table_data, colWidths=[col_width] * len(export_df.columns), repeatRows=1)
+        table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d1d5db")),
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 7),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(table)
+
+        if len(df) > 50:
+            elements.append(Spacer(1, 6))
+            elements.append(_paragraph(f"Showing first 50 of {len(df)} rows in the PDF.", styles["BodyText"]))
+
+    if chart_buffer:
+        elements.append(PageBreak())
+        elements.append(Paragraph("Graph", styles["Heading2"]))
+        chart_buffer.seek(0)
+        elements.append(Image(chart_buffer, width=560, height=300))
+
+    if answer:
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Generated Insight", styles["Heading2"]))
+        elements.append(_paragraph(answer, styles["BodyText"]))
 
     doc.build(elements)
     buffer.seek(0)
     return buffer
 
-# -----------------------------
-# SAFE SQL EXECUTION
-# -----------------------------
-def run_sql(query):
-    sql_raw = generate_sql(query)
-    sql = clean_sql(sql_raw, query)
 
-    # 🔥 FINAL SAFETY (DON'T REMOVE)
-    if not sql.lower().startswith("select"):
-        sql = "SELECT * FROM patients LIMIT 100"
+def render_structured_tab():
+    st.subheader("Structured healthcare analytics")
+    st.caption("Ask questions such as: show average glucose level only for female")
 
-    conn = sqlite3.connect("database/healthcare.db")
+    query = st.text_input("Enter structured query", key="structured_query")
+    run = st.button("Run Structured Query", type="primary")
 
-    try:
-        df = pd.read_sql_query(sql, conn)
-    except Exception as e:
-        st.error(f"SQL Error: {e}")
-        df = pd.DataFrame()
+    if run:
+        if not query.strip():
+            st.warning("Please enter a query.")
+        else:
+            sql, df, error = execute_sql(query)
+            st.session_state.structured = {
+                "query": query,
+                "sql": sql,
+                "df": df,
+                "error": error,
+                "chart": None,
+            }
 
-    conn.close()
+    result = st.session_state.get("structured")
+    if not result:
+        return
 
-    return sql, df
+    st.markdown("#### Generated SQL")
+    st.code(result["sql"], language="sql")
 
-# -----------------------------
-# TABS
-# -----------------------------
-tab1, tab2, tab3 = st.tabs(["📊 Structured", "📚 Unstructured", "🔥 Hybrid"])
+    if result["error"]:
+        st.error(result["error"])
+        return
 
-# ==============================
-# 📊 STRUCTURED
-# ==============================
-with tab1:
+    filtered_df = apply_dataframe_filter(result["df"], "structured")
+    st.markdown("#### Tabular Data")
+    st.dataframe(filtered_df, use_container_width=True)
 
-    query_sql = st.text_input("Enter query", key="structured_query")
+    st.markdown("#### Graph")
+    chart_buffer, chart_meta = build_chart(filtered_df, "structured")
+    st.session_state.structured["chart"] = chart_buffer
 
-    if st.button("Run Structured Query"):
+    pdf = generate_pdf_report(
+        "Structured Healthcare Analytics Report",
+        result["query"],
+        sql=result["sql"],
+        df=filtered_df,
+        chart_buffer=chart_buffer,
+    )
+    st.download_button(
+        "Download Structured PDF Report",
+        data=pdf,
+        file_name="structured_healthcare_report.pdf",
+        mime="application/pdf",
+    )
 
-        sql, df = run_sql(query_sql)
 
-        st.session_state.df = df
+def render_unstructured_tab():
+    st.subheader("Unstructured medical knowledge")
+    st.caption("Ask questions such as: what are the average age of diabetes and major reason of diabetes")
 
-        st.subheader("🧾 SQL")
-        st.code(sql)
+    query = st.text_input("Enter medical knowledge query", key="unstructured_query")
+    run = st.button("Run Unstructured Query", type="primary")
 
-    df = st.session_state.df
+    if run:
+        if not query.strip():
+            st.warning("Please enter a query.")
+        else:
+            with st.spinner("Retrieving knowledge and generating answer..."):
+                answer = rag_pipeline(query)
+            st.session_state.unstructured = {"query": query, "answer": answer}
 
-    if df is not None and not df.empty:
+    result = st.session_state.get("unstructured")
+    if not result:
+        return
 
-        # FILTER
-        col = st.selectbox("Filter Column", df.columns, key="f1")
+    st.markdown("#### Generated Answer")
+    st.write(result["answer"])
 
-        if pd.api.types.is_numeric_dtype(df[col]):
-            min_val, max_val = float(df[col].min()), float(df[col].max())
-            r = st.slider("Range", min_val, max_val, (min_val, max_val), key="f2")
-            df = df[(df[col] >= r[0]) & (df[col] <= r[1])]
+    pdf = generate_pdf_report(
+        "Unstructured Healthcare Knowledge Report",
+        result["query"],
+        answer=result["answer"],
+    )
+    st.download_button(
+        "Download Unstructured PDF Report",
+        data=pdf,
+        file_name="unstructured_healthcare_report.pdf",
+        mime="application/pdf",
+    )
 
-        st.subheader("📊 Data")
-        st.dataframe(df)
 
-        # GRAPH
-        numeric = df.select_dtypes(include="number").columns
-        chart_path = None
+def render_hybrid_tab():
+    st.subheader("Hybrid SQL plus medical knowledge")
+    st.caption("Ask combined questions such as: show average glucose by gender and explain diabetes reasons")
 
-        if len(numeric) >= 2:
-            x = st.selectbox("X-axis", numeric, key="sx")
-            y = st.selectbox("Y-axis", numeric, index=1, key="sy")
+    query = st.text_input("Enter hybrid query", key="hybrid_query")
+    run = st.button("Run Hybrid Query", type="primary")
 
-            st.bar_chart(df[[x, y]])
-            chart_path = create_chart(df, x, y)
+    if run:
+        if not query.strip():
+            st.warning("Please enter a query.")
+        else:
+            # 🔥 STEP 1: Split structured + unstructured parts
+            structured_part = query.split("and")[0]
 
-        # PDF
-        buffer = BytesIO()
-        doc = SimpleDocTemplate(buffer)
-        elements = []
+            # 🔥 SQL execution
+            sql, df, error = execute_sql(structured_part)
 
-        data = [df.columns.tolist()] + df.values.tolist()
-        table = Table(data)
+            # 🔥 RAG execution
+            rag_answer = rag_pipeline(query)
 
-        table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black),
-        ]))
+            # 🔥 Final combined response
+            final_answer = generate_final(
+                query=query,
+                sql=df.head(20).to_string(index=False) if not df.empty else "No SQL rows returned.",
+                rag=rag_answer,
+                pred=None,
+            )
 
-        elements.append(table)
+            st.session_state.hybrid = {
+                "query": query,
+                "sql": sql,
+                "df": df,
+                "error": error,
+                "rag": rag_answer,
+                "final": final_answer,
+            }
 
-        if chart_path:
-            elements.append(Image(chart_path, width=400, height=300))
+    result = st.session_state.get("hybrid")
+    if not result:
+        return
 
-        doc.build(elements)
-        buffer.seek(0)
+    # ✅ SHOW SQL
+    st.markdown("#### Generated SQL")
+    st.code(result["sql"], language="sql")
 
-        st.download_button("⬇ Download PDF", buffer, "structured.pdf")
+    if result["error"]:
+        st.error(result["error"])
+        return
 
-# ==============================
-# 📚 UNSTRUCTURED
-# ==============================
-with tab2:
+    # ✅ TABLE
+    filtered_df = apply_dataframe_filter(result["df"], "hybrid")
 
-    query_rag = st.text_input("Ask question", key="rag_query")
+    st.markdown("#### Tabular Data")
+    if filtered_df.empty:
+        st.info("No structured data available for this query.")
+    else:
+        st.dataframe(filtered_df, use_container_width=True)
 
-    if st.button("Run RAG"):
+    # ✅ RAG OUTPUT
+    st.markdown("#### Retrieved Medical Knowledge")
+    st.write(result["rag"])
 
-        ans = rag_pipeline(query_rag)
+    # ✅ FINAL COMBINED REPORT
+    st.markdown("#### Final Combined Report")
+    st.write(result["final"])
 
-        st.subheader("🤖 Answer")
-        st.write(ans)
+    # ✅ PDF (NO GRAPH)
+    pdf = generate_pdf_report(
+        "Hybrid Healthcare Analytics Report",
+        result["query"],
+        sql=result["sql"],
+        df=filtered_df,
+        answer=f"Medical knowledge:\n{result['rag']}\n\nFinal combined report:\n{result['final']}",
+        chart_buffer=None,  # ❌ NO GRAPH
+    )
 
-        pdf = generate_text_pdf(ans)
-        st.download_button("⬇ Download PDF", pdf, "rag.pdf")
+    st.download_button(
+        "Download Hybrid PDF Report",
+        data=pdf,
+        file_name="hybrid_healthcare_report.pdf",
+        mime="application/pdf",
+    )
 
-# ==============================
-# 🔥 HYBRID
-# ==============================
-with tab3:
 
-    query_hybrid = st.text_input("Enter query", key="hybrid_query")
+def main():
+    st.set_page_config(page_title="Diabetes and Hypertension AI Analytics", layout="wide")
+    ensure_database()
 
-    if st.button("Run Hybrid Query"):
+    st.title("Diabetes and Hypertension AI Analytics System")
+    st.write(
+        "Ask healthcare questions in natural language. The app can generate SQL, show tabular data, draw graphs, "
+        "answer medical knowledge questions with RAG, and export PDF reports."
+    )
 
-        sql, df = run_sql(query_hybrid)
+    tab_structured, tab_unstructured, tab_hybrid = st.tabs(
+        ["Structured", "Unstructured", "Hybrid"]
+    )
 
-        st.session_state.hybrid_df = df
-        st.session_state.rag = rag_pipeline(query_hybrid)
-        st.session_state.final = generate_final(
-            query_hybrid,
-            df.to_string(),
-            st.session_state.rag,
-            None
-        )
+    with tab_structured:
+        render_structured_tab()
 
-        st.subheader("🧾 SQL")
-        st.code(sql)
+    with tab_unstructured:
+        render_unstructured_tab()
 
-    df = st.session_state.hybrid_df
+    with tab_hybrid:
+        render_hybrid_tab()
 
-    if df is not None and not df.empty:
 
-        # FILTER
-        col = st.selectbox("Filter Column (Hybrid)", df.columns, key="hf1")
-
-        if pd.api.types.is_numeric_dtype(df[col]):
-            min_val, max_val = float(df[col].min()), float(df[col].max())
-            r = st.slider("Range", min_val, max_val, (min_val, max_val), key="hf2")
-            df = df[(df[col] >= r[0]) & (df[col] <= r[1])]
-
-        st.subheader("📊 Data")
-        st.dataframe(df)
-
-        # GRAPH
-        numeric = df.select_dtypes(include="number").columns
-        chart_path = None
-
-        if len(numeric) >= 2:
-            x = st.selectbox("X-axis", numeric, key="hx")
-            y = st.selectbox("Y-axis", numeric, index=1, key="hy")
-
-            st.bar_chart(df[[x, y]])
-            chart_path = create_chart(df, x, y)
-
-        # PDF
-        buffer = BytesIO()
-        doc = SimpleDocTemplate(buffer)
-        elements = []
-
-        data = [df.columns.tolist()] + df.values.tolist()
-        table = Table(data)
-
-        table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black),
-        ]))
-
-        elements.append(table)
-
-        if chart_path:
-            elements.append(Image(chart_path, width=400, height=300))
-
-        styles = getSampleStyleSheet()
-
-        elements.append(Paragraph("<b>Knowledge:</b>", styles["Normal"]))
-        elements.append(Paragraph(st.session_state.get("rag", ""), styles["Normal"]))
-
-        elements.append(Paragraph("<b>Final Response:</b>", styles["Normal"]))
-        elements.append(Paragraph(st.session_state.get("final", ""), styles["Normal"]))
-
-        doc.build(elements)
-        buffer.seek(0)
-
-        st.download_button("⬇ Download Full Report", buffer, "hybrid.pdf")
-
-        st.subheader("📚 Knowledge")
-        st.write(st.session_state.get("rag", ""))
-
-        st.subheader("🤖 Final Response")
-        st.write(st.session_state.get("final", ""))
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,7 @@
 streamlit
 pandas
 numpy
+matplotlib
 scikit-learn
 langchain
 langgraph
@@ -9,3 +10,6 @@ faiss-cpu
 transformers
 torch
 python-dotenv
+requests
+reportlab
+pyarrow

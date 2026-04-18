@@ -1,42 +1,43 @@
 import os
+
 import pandas as pd
+
 from rag.chunking import chunk_text
-from rag.vector_store import add_documents, create_index
+from rag.vector_store import add_documents, create_index, reset_store
 
-def ingest_data():
 
-    path = "data/unstructured/train-00000-of-00001.parquet"
-
-    # ✅ Fallback if file not found
+def _load_unstructured_texts(path):
     if not os.path.exists(path):
-        print("⚠️ Parquet file not found. Using fallback data.")
-
-        texts = [
-            "Diabetes is a chronic disease caused by high blood sugar.",
-            "Hypertension increases risk of heart disease and stroke.",
-            "Obesity is a major risk factor for diabetes.",
-            "High glucose levels can damage blood vessels.",
-            "Healthy lifestyle reduces diabetes risk."
+        return [
+            "Diabetes is a chronic disease associated with high blood sugar.",
+            "Common risk factors for type 2 diabetes include excess body weight, family history, inactivity, age, and high blood pressure.",
+            "High blood glucose over time can damage blood vessels, nerves, kidneys, eyes, and the heart.",
+            "Healthy food choices, physical activity, medication adherence, and regular monitoring can reduce diabetes complications.",
         ]
 
+    df = pd.read_parquet(path)
+
+    if {"question", "answer"}.issubset(df.columns):
+        texts = (
+            "Question: "
+            + df["question"].astype(str)
+            + "\nAnswer: "
+            + df["answer"].astype(str)
+        ).tolist()
     else:
-        print("✅ Loading real dataset...")
-        df = pd.read_parquet(path)
+        texts = df.astype(str).agg("\n".join, axis=1).tolist()
 
-        # Take first column as text
-        texts = df.iloc[:, 0].astype(str).tolist()
+    return texts[:300]
 
-        # 🔥 LIMIT DATA (VERY IMPORTANT FOR MEMORY)
-        texts = texts[:200]
 
-    # 🔥 Chunking (smaller chunks = less memory)
+def ingest_data():
+    path = "data/unstructured/train-00000-of-00001.parquet"
+    texts = _load_unstructured_texts(path)
+
     chunks = []
-    for t in texts:
-        chunks.extend(chunk_text(t, size=200))
+    for text in texts:
+        chunks.extend(chunk_text(text, size=350))
 
-    print(f"✅ Total chunks: {len(chunks)}")
-
-    # Add to vector store
+    reset_store()
     add_documents(chunks)
-
     return create_index()
