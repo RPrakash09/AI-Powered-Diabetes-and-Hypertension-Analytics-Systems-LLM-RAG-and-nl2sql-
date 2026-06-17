@@ -1,7 +1,7 @@
 from functools import lru_cache
 
 from rag.ingest import ingest_data
-from rag.vector_store import search
+from rag.vector_store import search, search_results
 from utils.llm import generate_text
 
 
@@ -10,9 +10,14 @@ def _get_index():
     return ingest_data()
 
 
-def rag_pipeline(query):
+def rag_pipeline(query, return_metadata=False, k=4):
     index = _get_index()
-    context = search(query, index)
+    if return_metadata:
+        results = search_results(query, index, k=k)
+        context = "\n\n".join(item["text"] for item in results)
+    else:
+        results = []
+        context = search(query, index, k=k)
 
     prompt = f"""
 You are a healthcare AI assistant. Use the retrieved medical context to answer the question.
@@ -30,4 +35,14 @@ Question:
 {query}
 """
 
-    return generate_text(prompt)
+    answer = generate_text(prompt)
+    if return_metadata:
+        return {
+            "answer": answer,
+            "retrieved_count": len(results),
+            "requested_k": k,
+            "context": context,
+            "retrieved_texts": [item["text"] for item in results],
+        }
+
+    return answer

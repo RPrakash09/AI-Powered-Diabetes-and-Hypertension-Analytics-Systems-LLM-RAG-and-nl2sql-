@@ -15,6 +15,7 @@ from agents.nl2sql_agent import clean_sql, generate_sql
 from agents.rag_agent import rag_pipeline
 from agents.response_generator import generate_final
 from database.db_setup import create_database
+from utils.evaluation import build_evaluation_metrics, elapsed_seconds, start_timer
 
 
 DB_PATH = "database/healthcare.db"
@@ -160,7 +161,7 @@ def _paragraph(text, style):
     return Paragraph(safe, style)
 
 
-def generate_pdf_report(title, query, sql=None, df=None, answer=None, chart_buffer=None):
+def generate_pdf_report(title, query, sql=None, df=None, answer=None, chart_buffer=None, metrics_df=None):
     buffer = BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -216,6 +217,32 @@ def generate_pdf_report(title, query, sql=None, df=None, answer=None, chart_buff
         chart_buffer.seek(0)
         elements.append(Image(chart_buffer, width=560, height=300))
 
+    if metrics_df is not None and not metrics_df.empty:
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Evaluation Metrics", styles["Heading2"]))
+        export_metrics = metrics_df.astype(str)
+        table_data = [export_metrics.columns.tolist()] + export_metrics.values.tolist()
+        page_width = landscape(letter)[0] - 56
+        metric_col_width = page_width / max(len(export_metrics.columns), 1)
+        metric_table = Table(
+            table_data,
+            colWidths=[metric_col_width] * len(export_metrics.columns),
+            repeatRows=1,
+        )
+        metric_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#374151")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d1d5db")),
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 7),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(metric_table)
+
     if answer:
         elements.append(Spacer(1, 10))
         elements.append(Paragraph("Generated Insight", styles["Heading2"]))
@@ -237,13 +264,23 @@ def render_structured_tab():
         if not query.strip():
             st.warning("Please enter a query.")
         else:
+            started = start_timer()
             sql, df, error = execute_sql(query)
+            metrics = build_evaluation_metrics(
+                "structured",
+                elapsed_seconds(started),
+                query=query,
+                df=df,
+                sql=sql,
+                sql_error=error,
+            )
             st.session_state.structured = {
                 "query": query,
                 "sql": sql,
                 "df": df,
                 "error": error,
                 "chart": None,
+                "metrics": metrics,
             }
 
     result = st.session_state.get("structured")
@@ -265,12 +302,16 @@ def render_structured_tab():
     chart_buffer, chart_meta = build_chart(filtered_df, "structured")
     st.session_state.structured["chart"] = chart_buffer
 
+    st.markdown("#### Evaluation Metrics")
+    st.dataframe(result["metrics"], use_container_width=True, hide_index=True)
+
     pdf = generate_pdf_report(
         "Structured Healthcare Analytics Report",
         result["query"],
         sql=result["sql"],
         df=filtered_df,
         chart_buffer=chart_buffer,
+        metrics_df=result["metrics"],
     )
     st.download_button(
         "Download Structured PDF Report",
@@ -292,8 +333,22 @@ def render_unstructured_tab():
             st.warning("Please enter a query.")
         else:
             with st.spinner("Retrieving knowledge and generating answer..."):
-                answer = rag_pipeline(query)
-            st.session_state.unstructured = {"query": query, "answer": answer}
+                started = start_timer()
+                rag_result = rag_pipeline(query, return_metadata=True)
+                response_time = elapsed_seconds(started)
+            metrics = build_evaluation_metrics(
+                "unstructured",
+                response_time,
+                query=query,
+                retrieved_count=rag_result["retrieved_count"],
+                requested_k=rag_result["requested_k"],
+                retrieved_texts=rag_result["retrieved_texts"],
+            )
+            st.session_state.unstructured = {
+                "query": query,
+                "answer": rag_result["answer"],
+                "metrics": metrics,
+            }
 
     result = st.session_state.get("unstructured")
     if not result:
@@ -302,10 +357,14 @@ def render_unstructured_tab():
     st.markdown("#### Generated Answer")
     st.write(result["answer"])
 
+    st.markdown("#### Evaluation Metrics")
+    st.dataframe(result["metrics"], use_container_width=True, hide_index=True)
+
     pdf = generate_pdf_report(
         "Unstructured Healthcare Knowledge Report",
         result["query"],
         answer=result["answer"],
+        metrics_df=result["metrics"],
     )
     st.download_button(
         "Download Unstructured PDF Report",
@@ -326,6 +385,7 @@ def render_hybrid_tab():
         if not query.strip():
             st.warning("Please enter a query.")
         else:
+            started = start_timer()
             # 🔥 STEP 1: Split structured + unstructured parts
             structured_part = query.split("and")[0]
 
@@ -333,7 +393,8 @@ def render_hybrid_tab():
             sql, df, error = execute_sql(structured_part)
 
             # 🔥 RAG execution
-            rag_answer = rag_pipeline(query)
+            rag_result = rag_pipeline(query, return_metadata=True)
+            rag_answer = rag_result["answer"]
 
             # 🔥 Final combined response
             final_answer = generate_final(
@@ -341,6 +402,17 @@ def render_hybrid_tab():
                 sql=df.head(20).to_string(index=False) if not df.empty else "No SQL rows returned.",
                 rag=rag_answer,
                 pred=None,
+            )
+            metrics = build_evaluation_metrics(
+                "hybrid",
+                elapsed_seconds(started),
+                query=query,
+                df=df,
+                sql=sql,
+                sql_error=error,
+                retrieved_count=rag_result["retrieved_count"],
+                requested_k=rag_result["requested_k"],
+                retrieved_texts=rag_result["retrieved_texts"],
             )
 
             st.session_state.hybrid = {
@@ -350,6 +422,7 @@ def render_hybrid_tab():
                 "error": error,
                 "rag": rag_answer,
                 "final": final_answer,
+                "metrics": metrics,
             }
 
     result = st.session_state.get("hybrid")
@@ -381,6 +454,9 @@ def render_hybrid_tab():
     st.markdown("#### Final Combined Report")
     st.write(result["final"])
 
+    st.markdown("#### Evaluation Metrics")
+    st.dataframe(result["metrics"], use_container_width=True, hide_index=True)
+
     # ✅ PDF (NO GRAPH)
     pdf = generate_pdf_report(
         "Hybrid Healthcare Analytics Report",
@@ -389,6 +465,7 @@ def render_hybrid_tab():
         df=filtered_df,
         answer=f"Medical knowledge:\n{result['rag']}\n\nFinal combined report:\n{result['final']}",
         chart_buffer=None,  # ❌ NO GRAPH
+        metrics_df=result["metrics"],
     )
 
     st.download_button(
